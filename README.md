@@ -3,7 +3,7 @@ http benchmark tool to ran out your server bandwidth.
 
 用户在使用本工具前请先查看授权及免责声明，webBenchmark仅仅是一个用于测试网页服务器性能的工具，用作其他用途，后果自负。
 
-Current version: 0.14 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
+Current version: 0.15 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 - random User-Agent on every Request
 - customizable Referer Url,
@@ -19,6 +19,14 @@ Current version: 0.14 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
   fine to connect and slow to transfer, and Go never falls back on slowness, so the
   default has to be the predictable one. Use `-6` only when you mean to test IPv6.
 - live status shows request count, failure count, downloaded bytes and average throughput.
+- **traffic and speed limits**: `-max-bytes 2GB` stops the run once that much has been
+  downloaded (handy on metered links), and `-max-rate 10MB` holds the *aggregate* download
+  speed under 10 MB/s with a single shared token bucket, so the cap does not drift as the
+  concurrency changes.
+- **web management panel**: `-web :8080` serves a small dashboard at `http://localhost:8080`
+  that shows live stats and lets you change the speed limit / traffic cap, or stop the run,
+  without restarting the process. Each start prints a fresh random login token (and a
+  direct login link) that stops working when the process exits.
 - **distributed mode**: one master with a web console drives many agents over a single
   end-to-end encrypted WebSocket, with one-time join tokens, a per-install CA, plain
   http or https, and optional SSH auto-install. See [Distributed mode](#distributed-mode).
@@ -100,6 +108,21 @@ Current version: 0.14 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
           kernel auto-tune). Only for machines where RAM, not bandwidth, is the
           constraint: setting it disables BDP auto-tuning, so a high-RTT link gets a
           lower per-connection ceiling. TCP only, ignored by -proto http3
+    -max-bytes string
+          stop after this much total traffic has been downloaded, e.g. 1GB, 500MB or a
+          plain byte count; empty means unlimited. Units are 1024-based and case
+          insensitive (k/m/g/t, with or without a trailing b)
+    -max-rate string
+          cap the aggregate download speed across all connections, e.g. 10MB (bytes per
+          second); empty means unlimited. One shared token bucket limits the total rate,
+          independent of how many connections are running
+    -web string
+          serve a web management panel at this address, e.g. :8080 or 127.0.0.1:8080
+          (a bare port is bound to localhost). The panel shows live stats and can change
+          the speed limit / traffic cap or stop the run. There is no default port: the
+          panel is off unless -web is given. Log in with the token printed at startup;
+          scripts can send it as "Authorization: Bearer <token>". Note that :8080
+          listens on every interface, and the panel is plain http
 
 # Download
 

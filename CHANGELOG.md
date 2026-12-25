@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.15
+
+### Added — traffic/speed limits and a single-node web management panel
+
+- **`-max-bytes` stops the run at a total-traffic cap** (e.g. `-max-bytes 2GB`). On metered
+  links a benchmark that quietly burns tens of gigabytes is real money; the cap lets the run
+  end itself instead of relying on someone watching it. Both the HTTP and the raw download
+  paths feed a single byte counter, so the cap is honoured in either mode.
+- **`-max-rate` holds the aggregate download speed under a ceiling** (e.g. `-max-rate 10MB`
+  for 10 MB/s). It is one token bucket shared by every connection, so the limit is on the
+  *total* rate and does not drift as the auto ramp changes concurrency. Sizes are 1024-based
+  and accept `k/m/g/t` with or without a trailing `b`.
+- **`-web` serves a small management panel** (e.g. `-web :8080`). It shows live throughput,
+  request/failure counts and the current concurrency, and lets you change the speed limit or
+  traffic cap on the fly or stop the run — all without restarting the process. Lowering the
+  traffic cap below what has already been downloaded stops the run immediately. Access
+  needs a random login token printed at startup and valid only for that process. The panel
+  is plain http and warns when bound to a non-local address.
+
 ## 0.14
 
 ### Changed — auto mode converges on the real optimum instead of the nearest power of two

@@ -203,7 +203,7 @@ func rawPull(ctx context.Context, opts *benchOptions, req *rawRequest) error {
 	// 再发下一个，这样连接永远不会空转等超时。
 	var since int64
 	sink := func(n int64) error {
-		stats.bytes.Add(uint64(n))
+		accountBytes(int(n), nil)
 		since += n
 		if req.budget > 0 && since >= req.budget {
 			if werr := write(req.line); werr != nil {

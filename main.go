@@ -21,7 +21,7 @@ import (
 	"github.com/apoorvam/goterminal"
 )
 
-const version = "0.14"
+const version = "0.15"
 
 type benchOptions struct {
 	postContent string
@@ -70,6 +70,11 @@ var (
 	dnsServer       = flag.String("dns", "8.8.8.8", "dns server used for the target ip display")
 	rcvBuf          = flag.Int("rcvbuf", 0, "cap the kernel receive buffer per connection in bytes, 0 lets the kernel auto-tune; lower it only when RAM, not bandwidth, is the constraint")
 	rawMode         = flag.Bool("raw", false, "measure raw socket throughput: after the TLS handshake the encrypted stream is discarded without decrypting. No status codes and no per-request accounting; tcp + http1 only")
+
+	// 流量与速率限制，以及本机 Web 管理面板。
+	maxBytesFlag = flag.String("max-bytes", "", "stop after this much total traffic has been downloaded, e.g. 1GB or 500MB; empty means unlimited")
+	maxRateFlag  = flag.String("max-rate", "", "cap aggregate download speed across all connections, e.g. 10MB (bytes/s); empty means unlimited")
+	webAddr      = flag.String("web", "", "serve a web management panel at this address, e.g. :8080 or 127.0.0.1:8080; shows live stats and lets you change limits or stop the run. Off when omitted; a login token is printed at startup")
 
 	// 自动模式的收敛参数。分辨率优先于速度：宁可多测几个窗口，也不要停在错的一档。
 	rampStep       = flag.Float64("ramp-step", autoStep, "auto mode: multiplicative concurrency step while climbing, e.g. 1.5 grows 4->6->9->14")
@@ -416,7 +421,7 @@ type countingReader struct {
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
-		stats.bytes.Add(uint64(n))
+		accountBytes(n, c.touch)
 		if c.touch != nil {
 			c.touch()
 		}
@@ -532,6 +537,11 @@ Examples:
       ~25MB), at the cost of a lower per-connection ceiling on long-RTT links
   webBenchmark -s https://some.website -ramp-window 8
       noisy link: longer measurement windows make the automatic ramp less jittery
+  webBenchmark -s https://some.website -max-rate 10MB -max-bytes 2GB
+      hold aggregate speed under 10 MB/s and stop once 2 GB has been downloaded
+  webBenchmark -s https://some.website -web :8080
+      open a web panel on http://localhost:8080 to watch live stats and change the
+      speed limit / traffic cap or stop the run without restarting
   webBenchmark -master 0.0.0.0:8443
       run the master: web console on https://<host>:8443 plus the agent control plane
   webBenchmark -join wb1_xxxxx
@@ -582,6 +592,12 @@ func validateFlags() error {
 	}
 	if *rcvBuf < 0 {
 		return fmt.Errorf("-rcvbuf must be >= 0, got %d", *rcvBuf)
+	}
+	if _, err := parseSize(*maxBytesFlag); err != nil {
+		return fmt.Errorf("-max-bytes: %w", err)
+	}
+	if _, err := parseSize(*maxRateFlag); err != nil {
+		return fmt.Errorf("-max-rate: %w", err)
 	}
 	if *rawMode {
 		switch strings.ToLower(strings.TrimSpace(*protoFlag)) {
@@ -726,11 +742,33 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// runCtx 让"流量到顶"和 Web 面板上的"停止"都能收工整轮压测，
+	// 而不必动到负责接收系统信号的父 ctx。
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	maxBytes, _ := parseSize(*maxBytesFlag)
+	maxRate, _ := parseSize(*maxRateFlag)
+	limits.init(runCtx, runCancel, maxRate, maxBytes)
+	if maxRate > 0 {
+		fmt.Fprintf(os.Stderr, "limit: speed capped at %s/s\n", readableBytes(float64(maxRate)))
+	}
+	if maxBytes > 0 {
+		fmt.Fprintf(os.Stderr, "limit: traffic capped at %s total\n", readableBytes(float64(maxBytes)))
+	}
+
+	if addr := panelAddr(*webAddr); addr != "" {
+		if err := serveWebPanel(runCtx, addr, time.Now()); err != nil {
+			fmt.Fprintf(os.Stderr, "webBenchmark: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	if len(*subscribe) > 0 {
-		go subscribeLoop(ctx, *subscribe)
+		go subscribeLoop(runCtx, *subscribe)
 	}
 	if len(*targetInput) > 0 && *detectLocation {
-		go refreshLocationLoop(ctx, *targetInput)
+		go refreshLocationLoop(runCtx, *targetInput)
 	}
 	if *xforwardfor || *proxySpoof {
 		// 后台预热，绝不放到请求路径上，否则拉取慢时会卡住整个压测。
@@ -764,7 +802,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		showStat(ctx)
+		showStat(runCtx)
 	}()
 
 	if opts.raw {
@@ -782,7 +820,7 @@ func main() {
 		}
 
 		// 自动模式下允许用单键随时微调并发；终端不支持 raw 模式时静默降级。
-		if restore, ok := startKeyReader(ctx, stop, func(factor float64, label string) {
+		if restore, ok := startKeyReader(runCtx, runCancel, func(factor float64, label string) {
 			if ramp := activeRamp.Load(); ramp != nil {
 				ramp.Adjust(factor, label)
 			}
@@ -794,7 +832,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runAutoRamp(ctx, opts, &wg, start)
+			runAutoRamp(runCtx, opts, &wg, start)
 		}()
 	} else {
 		routines := *count
@@ -810,7 +848,7 @@ func main() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				worker(ctx, opts, getTargetURL)
+				worker(runCtx, opts, getTargetURL)
 			}()
 		}
 	}
