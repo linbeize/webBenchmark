@@ -11,31 +11,39 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/shirou/gopsutil/mem"
 )
 
-// Web 管理面板：本机压测模式下的一个只读 + 少量控制的小面板。
+// Web 管理面板：单机压测模式下的仪表盘加遥控器。
 //
-// 它不是分布式模式那套带登录和 CA 的控制台（那是 -master 的职责），而是单机跑压测时
-// 的一块仪表盘：实时看吞吐，并且能在不重启进程的情况下调整限速、调整流量上限、
-// 一键停止。每次启动随机生成一个临时 token，登录后才能看数据和操作，进程退出即失效。
+// 它不是分布式模式那套带 CA 的控制台（那是 -master 的职责）。这里可以在浏览器里设置
+// 目标、并发、协议、限速、流量上限等全部参数，一键开跑 / 停止，并实时看到吞吐、失败
+// 分类、爬坡过程和本机 CPU / 内存。每次进程启动随机生成一个临时 token，登录后才能
+// 看数据和操作，进程退出即失效。
 
 type webPanel struct {
-	startAt time.Time
 	token   string // 打印在终端里的登录 token
 	session string // 登录后写进 cookie 的会话值，与 token 分开，cookie 泄露不等于 token 泄露
+
+	mu        sync.Mutex
+	lastBytes uint64
+	lastTime  time.Time
+	nowRate   float64
 }
 
 const panelCookie = "wb_panel"
 
-func newWebPanel(startAt time.Time) (*webPanel, error) {
+func newWebPanel() (*webPanel, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return nil, fmt.Errorf("web panel token: %w", err)
 	}
 	return &webPanel{
-		startAt: startAt,
 		token:   hex.EncodeToString(buf[:16]),
 		session: hex.EncodeToString(buf[16:]),
 	}, nil
@@ -95,20 +103,35 @@ func (p *webPanel) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// routes 只有登录页外壳和登录接口是公开的，页面本身不含任何运行数据。
 func (p *webPanel) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", p.handleIndex)
 	mux.HandleFunc("/api/login", p.handleLogin)
-	mux.HandleFunc("/api/stats", p.auth(p.handleStats))
-	mux.HandleFunc("/api/limit", p.auth(p.handleLimit))
+	mux.HandleFunc("/api/status", p.auth(p.handleStatus))
+	mux.HandleFunc("/api/start", p.auth(p.handleStart))
 	mux.HandleFunc("/api/stop", p.auth(p.handleStop))
+	mux.HandleFunc("/api/limit", p.auth(p.handleLimit))
 	return mux
 }
 
-// panelStats 是 /api/stats 返回的快照。字段名直接给前端 JS 用。
-type panelStats struct {
-	Target      string  `json:"target"`
+// panelStep 是爬坡表的一行。
+type panelStep struct {
+	Conc     int     `json:"conc"`
+	Rate     float64 `json:"rate"`
+	RateText string  `json:"rateText"`
+	PerConn  string  `json:"perConn"`
+	Gain     float64 `json:"gain"`
+	HasGain  bool    `json:"hasGain"`
+	Failed   uint64  `json:"failed"`
+}
+
+// panelStatus 是 /api/status 的完整快照：计数、爬坡、限制、配置回显、本机负载。
+type panelStatus struct {
+	Running bool      `json:"running"`
+	Target  string    `json:"target"`
+	Probe   string    `json:"probe"`
+	Config  runConfig `json:"config"`
+
 	Bytes       uint64  `json:"bytes"`
 	BytesText   string  `json:"bytesText"`
 	Requests    uint64  `json:"requests"`
@@ -120,69 +143,190 @@ type panelStats struct {
 	Elapsed     float64 `json:"elapsed"`
 	AvgRate     float64 `json:"avgRate"`
 	AvgRateText string  `json:"avgRateText"`
-	Conc        int     `json:"conc"`
-	Phase       string  `json:"phase"`
-	IsAuto      bool    `json:"isAuto"`
-	RateLimit   int64   `json:"rateLimit"`
-	RateText    string  `json:"rateText"`
-	MaxBytes    int64   `json:"maxBytes"`
-	MaxText     string  `json:"maxText"`
-	CapHit      bool    `json:"capHit"`
-	LastError   string  `json:"lastError"`
+	NowRate     float64 `json:"nowRate"`
+	NowRateText string  `json:"nowRateText"`
+
+	Conc     int         `json:"conc"`
+	Phase    string      `json:"phase"`
+	IsAuto   bool        `json:"isAuto"`
+	Low      int         `json:"low"`
+	High     int         `json:"high"`
+	Best     float64     `json:"best"`
+	BestText string      `json:"bestText"`
+	PeakAt   int         `json:"peakAt"`
+	Steps    []panelStep `json:"steps"`
+
+	RateLimit int64  `json:"rateLimit"`
+	RateText  string `json:"rateText"`
+	MaxBytes  int64  `json:"maxBytes"`
+	MaxText   string `json:"maxText"`
+	CapHit    bool   `json:"capHit"`
+	LastError string `json:"lastError"`
+
+	ProcCPU float64 `json:"procCPU"`
+	BusyCPU float64 `json:"busyCPU"`
+	RSS     float64 `json:"rss"`
+	MemPct  float64 `json:"memPct"`
 }
 
-func (p *webPanel) snapshot() panelStats {
-	elapsed := time.Since(p.startAt).Seconds()
+// cpuForPanel 单独记一份上一次的 CPU 快照，供面板算整机占用率；
+// 与终端 showStat 的采样相互独立，互不干扰。
+var (
+	panelCPUMu   sync.Mutex
+	panelPrevCPU cpuSample
+	panelHavePre bool
+	panelSelf    = selfProcess()
+)
+
+func (p *webPanel) snapshot() panelStatus {
+	running := engine.isRunning()
+	cfg := engine.Config()
+
+	engine.mu.Lock()
+	startAt := engine.startAt
+	probe := engine.probe
+	target := engine.target
+	engine.mu.Unlock()
+
+	elapsed := 0.0
+	if !startAt.IsZero() {
+		elapsed = time.Since(startAt).Seconds()
+	}
 	loaded := stats.bytes.Load()
 	var avg float64
 	if elapsed > 0 {
 		avg = float64(loaded) / elapsed
 	}
+
+	// 瞬时速率：拿两次 /api/status 之间的字节差除以时间差。前端每秒拉一次，天然就是"每秒"。
+	p.mu.Lock()
+	if !p.lastTime.IsZero() {
+		if d := time.Since(p.lastTime).Seconds(); d > 0 {
+			p.nowRate = float64(loaded-p.lastBytes) / d
+		}
+	}
+	p.lastBytes, p.lastTime = loaded, time.Now()
+	now := p.nowRate
+	p.mu.Unlock()
+	if !running {
+		now = 0
+	}
+
 	view := modeSnapshot()
 	rate := limits.Rate()
 	max := limits.MaxBytes()
 
-	rateText := "unlimited"
-	if rate > 0 {
-		rateText = readableBytes(float64(rate)) + "/s"
-	}
-	maxText := "unlimited"
-	if max > 0 {
-		maxText = readableBytes(float64(max))
+	steps := make([]panelStep, 0, len(view.steps))
+	for _, s := range view.steps {
+		perConn := 0.0
+		if s.conc > 0 {
+			perConn = s.rate / float64(s.conc)
+		}
+		steps = append(steps, panelStep{
+			Conc: s.conc, Rate: s.rate, RateText: readableBytes(s.rate) + "/s",
+			PerConn: readableBytes(perConn) + "/s", Gain: s.gain, HasGain: s.hasGain, Failed: s.failed,
+		})
 	}
 
-	return panelStats{
-		Target:      getTargetURL(),
-		Bytes:       loaded,
-		BytesText:   readableBytes(float64(loaded)),
-		Requests:    stats.requests.Load(),
-		RawSent:     stats.rawSent.Load(),
-		Raw:         *rawMode,
-		Failed:      stats.failed.Load(),
-		TimedOut:    stats.timedOut.Load(),
-		Rejected:    stats.rejected.Load(),
-		Elapsed:     elapsed,
-		AvgRate:     avg,
-		AvgRateText: readableBytes(avg) + "/s",
-		Conc:        view.level,
-		Phase:       view.phase,
-		IsAuto:      view.isAuto,
-		RateLimit:   rate,
-		RateText:    rateText,
-		MaxBytes:    max,
-		MaxText:     maxText,
-		CapHit:      limits.capHit.Load(),
-		LastError:   lastErrorMessage(),
+	st := panelStatus{
+		Running: running, Target: target, Probe: probe, Config: cfg,
+		Bytes: loaded, BytesText: readableBytes(float64(loaded)),
+		Requests: stats.requests.Load(), RawSent: stats.rawSent.Load(), Raw: cfg.Raw,
+		Failed: stats.failed.Load(), TimedOut: stats.timedOut.Load(), Rejected: stats.rejected.Load(),
+		Elapsed: elapsed, AvgRate: avg, AvgRateText: readableBytes(avg) + "/s",
+		NowRate: now, NowRateText: readableBytes(now) + "/s",
+		Conc: view.level, Phase: view.phase, IsAuto: view.isAuto,
+		Low: view.low, High: view.high, Best: view.best, BestText: readableBytes(view.best) + "/s", PeakAt: view.peakAt,
+		Steps:     steps,
+		RateLimit: rate, RateText: limitText(rate, "/s"),
+		MaxBytes: max, MaxText: limitText(max, ""),
+		CapHit: limits.capHit.Load(), LastError: lastErrorMessage(),
 	}
+
+	procCPU, procRSS := panelSelf.sample()
+	cur, haveCur := readCPUSample()
+	panelCPUMu.Lock()
+	busy, _ := cpuDelta(panelPrevCPU, panelHavePre, cur, haveCur)
+	panelPrevCPU, panelHavePre = cur, haveCur
+	panelCPUMu.Unlock()
+	st.ProcCPU, st.BusyCPU, st.RSS = procCPU, busy, procRSS
+	if vm, err := mem.VirtualMemory(); err == nil && vm != nil {
+		st.MemPct = vm.UsedPercent
+	}
+	return st
 }
 
-func (p *webPanel) handleStats(w http.ResponseWriter, _ *http.Request) {
+func limitText(n int64, suffix string) string {
+	if n <= 0 {
+		return "unlimited"
+	}
+	return readableBytes(float64(n)) + suffix
+}
+
+func (p *webPanel) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(p.snapshot())
 }
 
-// handleLimit 应用新的限制值。rate / max 作为表单或查询参数传入，支持带单位的字符串。
-// 字段出现才会被设置；传空字符串表示"解除该项限制"。
+// handleStart 从表单拼出一份配置并开跑。任何校验错误以 400 + 原因返回。
+func (p *webPanel) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "use POST", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	atoi := func(key string, def int) int {
+		if v := strings.TrimSpace(r.FormValue(key)); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				return n
+			}
+		}
+		return def
+	}
+	cfg := runConfig{
+		Target:   r.FormValue("target"),
+		Conc:     atoi("conc", 0),
+		Referer:  r.FormValue("referer"),
+		Proto:    firstNonEmpty(r.FormValue("proto"), "http1"),
+		Raw:      r.FormValue("raw") == "on",
+		Family:   firstNonEmpty(r.FormValue("family"), "4"),
+		XFF:      r.FormValue("xff") == "on",
+		Spoof:    r.FormValue("spoof") == "on",
+		Timeout:  atoi("timeout", 30),
+		NoReuse:  r.FormValue("noReuse") == "on",
+		Post:     r.FormValue("post"),
+		RandPost: r.FormValue("randPost") == "on",
+		RandSize: atoi("randSize", 1024),
+		IPs:      r.FormValue("ips"),
+		Headers:  r.FormValue("headers"),
+		MaxRate:  r.FormValue("maxRate"),
+		MaxBytes: r.FormValue("maxBytes"),
+		Country:  firstNonEmpty(r.FormValue("country"), "cn"),
+	}
+	if err := engine.Start(cfg); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	p.handleStatus(w, r)
+}
+
+func (p *webPanel) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "use POST", http.StatusMethodNotAllowed)
+		return
+	}
+	engine.Stop()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"stopped":true}`))
+}
+
+// handleLimit 在不停止压测的前提下即时调整限速 / 流量上限。
+// 字段出现才会被设置；传空字符串表示"解除该项限制"。两个值都校验通过才生效。
 func (p *webPanel) handleLimit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "use POST", http.StatusMethodNotAllowed)
@@ -192,8 +336,6 @@ func (p *webPanel) handleLimit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	// 两个值都校验通过才生效，避免只改了一半却返回错误。
 	rates, setRate := r.Form["rate"]
 	maxes, setMax := r.Form["max"]
 	var rate, max int64
@@ -216,17 +358,7 @@ func (p *webPanel) handleLimit(w http.ResponseWriter, r *http.Request) {
 	if setMax {
 		limits.SetMaxBytes(max)
 	}
-	p.handleStats(w, r)
-}
-
-func (p *webPanel) handleStop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "use POST", http.StatusMethodNotAllowed)
-		return
-	}
-	limits.Stop()
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"stopped":true}`))
+	p.handleStatus(w, r)
 }
 
 func (p *webPanel) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -239,9 +371,8 @@ func (p *webPanel) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveWebPanel 在 addr 上起一个 HTTP 服务，随 ctx 结束而关闭。
-// 绑定失败直接返回错误，让调用方决定是否致命。
-func serveWebPanel(ctx context.Context, addr string, startAt time.Time) error {
-	p, err := newWebPanel(startAt)
+func serveWebPanel(ctx context.Context, addr string) error {
+	p, err := newWebPanel()
 	if err != nil {
 		return err
 	}
@@ -277,7 +408,7 @@ func serveWebPanel(ctx context.Context, addr string, startAt time.Time) error {
 	return nil
 }
 
-// panelAddr 规范化 -web 的取值：允许 ":8080"、"8080"、"host:port"。
+// panelAddr 规范化面板地址：允许 ":8080"、"8080"、"host:port"。裸端口绑到本机。
 func panelAddr(spec string) string {
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
@@ -288,150 +419,3 @@ func panelAddr(spec string) string {
 	}
 	return spec
 }
-
-const panelHTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>webBenchmark panel</title>
-<style>
- :root{color-scheme:dark light}
- body{font:14px/1.5 system-ui,Segoe UI,Arial,sans-serif;margin:0;background:#0f1115;color:#e6e6e6}
- header{padding:16px 20px;background:#171a21;border-bottom:1px solid #262b35}
- header h1{margin:0;font-size:16px;font-weight:600}
- header .target{color:#8aa0c8;font-size:12px;word-break:break-all;margin-top:4px}
- main{padding:20px;max-width:860px;margin:0 auto}
- .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
- .card{background:#171a21;border:1px solid #262b35;border-radius:8px;padding:14px}
- .card .k{color:#8a94a6;font-size:12px}
- .card .v{font-size:20px;font-weight:600;margin-top:4px}
- .card .v small{font-size:12px;color:#8a94a6;font-weight:400}
- fieldset{background:#171a21;border:1px solid #262b35;border-radius:8px;padding:14px 16px;margin-bottom:16px}
- legend{color:#8a94a6;padding:0 6px}
- label{display:inline-block;min-width:120px;color:#b7c0cf}
- input[type=text]{background:#0f1115;border:1px solid #39404d;color:#e6e6e6;border-radius:6px;padding:6px 8px;width:140px}
- .row{margin:8px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
- button{background:#2d6cdf;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font-size:13px}
- button:hover{background:#3b7bef}
- button.stop{background:#c0392b}
- button.stop:hover{background:#d54433}
- .hint{color:#6f7888;font-size:12px}
- .err{color:#ff8a80;min-height:18px;font-size:12px;margin-top:6px}
- .badge{display:inline-block;background:#262b35;border-radius:4px;padding:2px 8px;font-size:12px;color:#9fd0a0}
- [hidden]{display:none!important}
-</style>
-</head>
-<body>
-<header>
- <h1>webBenchmark panel</h1>
- <div class="target" id="target">-</div>
-</header>
-<main id="login" hidden>
- <fieldset>
-  <legend>Login</legend>
-  <form class="row" id="login_form">
-   <label for="token_in">Token</label>
-   <input type="password" id="token_in" placeholder="printed in the terminal" autocomplete="off" style="width:280px">
-   <button>Log in</button>
-  </form>
-  <div class="err" id="login_msg"></div>
- </fieldset>
-</main>
-<main id="panel" hidden>
- <div class="grid">
-  <div class="card"><div class="k">Now (avg)</div><div class="v" id="rate">0B/s</div></div>
-  <div class="card"><div class="k">Downloaded</div><div class="v" id="bytes">0B</div></div>
-  <div class="card"><div class="k">Requests</div><div class="v" id="req">0</div></div>
-  <div class="card"><div class="k">Failed</div><div class="v" id="failed">0 <small id="failbd"></small></div></div>
-  <div class="card"><div class="k">Concurrency</div><div class="v" id="conc">0 <small id="phase"></small></div></div>
-  <div class="card"><div class="k">Elapsed</div><div class="v" id="elapsed">0s</div></div>
- </div>
-
- <fieldset>
-  <legend>Limits</legend>
-  <div class="row">
-   <label for="rate_in">Speed limit</label>
-   <input type="text" id="rate_in" placeholder="e.g. 10MB or blank">
-   <span class="hint">bytes/sec, blank = unlimited. now: <span class="badge" id="rate_now">-</span></span>
-  </div>
-  <div class="row">
-   <label for="max_in">Traffic cap</label>
-   <input type="text" id="max_in" placeholder="e.g. 1GB or blank">
-   <span class="hint">total bytes, stops when reached. now: <span class="badge" id="max_now">-</span></span>
-  </div>
-  <div class="row">
-   <button id="apply">Apply limits</button>
-   <button class="stop" id="stop">Stop benchmark</button>
-  </div>
-  <div class="err" id="msg"></div>
- </fieldset>
-</main>
-<script>
-let filled = false;
-function show(ok){
- document.getElementById('login').hidden = ok;
- document.getElementById('panel').hidden = !ok;
-}
-async function login(token){
- const msg = document.getElementById('login_msg'); msg.textContent='';
- try{
-  const r = await fetch('api/login',{method:'POST',body:new URLSearchParams({token:token})});
-  if(!r.ok){ show(false); msg.textContent = await r.text(); return; }
-  document.getElementById('token_in').value='';
-  await refresh();
- }catch(e){ msg.textContent = 'request failed'; }
-}
-async function refresh(){
- try{
-  const r = await fetch('api/stats');
-  if(r.status === 401){ show(false); return; }
-  const d = await r.json();
-  show(true);
-  if(!filled){
-   // 预填当前值，只改其中一项时不会把另一项误清成不限。
-   document.getElementById('rate_in').value = d.rateLimit ? d.rateText : '';
-   document.getElementById('max_in').value = d.maxBytes ? d.maxText : '';
-   filled = true;
-  }
-  document.getElementById('target').textContent = d.target || '(no target)';
-  document.getElementById('rate').textContent = d.avgRateText;
-  document.getElementById('bytes').textContent = d.bytesText;
-  document.getElementById('req').textContent = d.raw ? (d.rawSent + ' sent') : d.requests;
-  document.getElementById('failed').textContent = d.failed;
-  let bd = [];
-  if(d.timedOut) bd.push('timeout:'+d.timedOut);
-  if(d.rejected) bd.push('rejected:'+d.rejected);
-  document.getElementById('failbd').textContent = bd.length ? '('+bd.join(',')+')' : '';
-  document.getElementById('conc').textContent = d.conc;
-  document.getElementById('phase').textContent = (d.isAuto?'auto ':'')+d.phase+(d.capHit?' · capped':'');
-  document.getElementById('elapsed').textContent = Math.round(d.elapsed)+'s';
-  document.getElementById('rate_now').textContent = d.rateText;
-  document.getElementById('max_now').textContent = d.maxText;
- }catch(e){ /* server likely stopped */ }
-}
-async function apply(){
- const msg = document.getElementById('msg'); msg.textContent='';
- const body = new URLSearchParams();
- body.append('rate', document.getElementById('rate_in').value.trim());
- body.append('max', document.getElementById('max_in').value.trim());
- try{
-  const r = await fetch('api/limit',{method:'POST',body:body});
-  if(!r.ok){ msg.textContent = await r.text(); return; }
-  refresh();
- }catch(e){ msg.textContent = 'request failed'; }
-}
-async function stop(){
- if(!confirm('Stop the benchmark?')) return;
- try{ await fetch('api/stop',{method:'POST'}); }catch(e){}
-}
-document.getElementById('apply').addEventListener('click', apply);
-document.getElementById('stop').addEventListener('click', stop);
-document.getElementById('login_form').addEventListener('submit', e => { e.preventDefault(); login(document.getElementById('token_in').value.trim()); });
-const linked = new URLSearchParams(location.hash.slice(1)).get('token');
-if(linked){ history.replaceState(null,'',location.pathname); login(linked); } else { refresh(); }
-setInterval(() => { if(!document.getElementById('panel').hidden) refresh(); }, 1000);
-
-</script>
-</body>
-</html>`

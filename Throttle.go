@@ -52,12 +52,7 @@ func (c *limitControl) init(ctx context.Context, cancel context.CancelFunc, rate
 	c.tokens = float64(rate) // 允许一秒的突发，避免启动瞬间被过度削平
 	c.mu.Unlock()
 	c.maxBytes.Store(maxBytes)
-}
-
-func (c *limitControl) active() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.cancel != nil
+	c.capHit.Store(false) // 可重复初始化：面板每开一轮都重新 init，必须清掉上一轮的到顶标记
 }
 
 // SetRate 动态调整聚合速率上限（字节/秒），0 表示解除限速。供 Web 面板调用。

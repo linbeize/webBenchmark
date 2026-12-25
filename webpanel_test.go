@@ -6,11 +6,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestPanelAuth(t *testing.T) {
-	p, err := newWebPanel(time.Now())
+	p, err := newWebPanel()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +31,7 @@ func TestPanelAuth(t *testing.T) {
 		}
 	}
 
-	expect("stats without login", do("GET", "/api/stats", "", nil), 401)
+	expect("stats without login", do("GET", "/api/status", "", nil), 401)
 	expect("limit without login", do("POST", "/api/limit", "rate=1m", nil), 401)
 	expect("stop without login", do("POST", "/api/stop", "", nil), 401)
 	expect("wrong token", do("POST", "/api/login", "token=nope", nil), 401)
@@ -48,8 +47,8 @@ func TestPanelAuth(t *testing.T) {
 		t.Fatalf("want one HttpOnly cookie, got %v", cookies)
 	}
 	cookie := cookies[0].Name + "=" + cookies[0].Value
-	expect("stats with cookie", do("GET", "/api/stats", "", map[string]string{"Cookie": cookie}), 200)
-	expect("stats with bearer", do("GET", "/api/stats", "", map[string]string{"Authorization": "Bearer " + p.token}), 200)
+	expect("stats with cookie", do("GET", "/api/status", "", map[string]string{"Cookie": cookie}), 200)
+	expect("stats with bearer", do("GET", "/api/status", "", map[string]string{"Authorization": "Bearer " + p.token}), 200)
 	expect("cross-origin stop", do("POST", "/api/stop", "", map[string]string{"Cookie": cookie, "Origin": "http://evil.test"}), 403)
 }
 

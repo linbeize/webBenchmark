@@ -112,6 +112,24 @@ type requestStats struct {
 
 var stats requestStats
 
+// reset 把所有计数清零，供面板开始新一轮压测时调用。
+func (s *requestStats) reset() {
+	s.requests.Store(0)
+	s.failed.Store(0)
+	s.rawSent.Store(0)
+	s.bytes.Store(0)
+	s.timedOut.Store(0)
+	s.rejected.Store(0)
+}
+
+// resetErrors 清空错误去重表和状态栏上的最后一条错误。
+func resetErrors() {
+	errMu.Lock()
+	seenError = make(map[string]struct{})
+	lastError = ""
+	errMu.Unlock()
+}
+
 // maxVisibleNics 限制网卡表最多列几条：跑着 docker 的机器动辄十几个接口，
 // 全铺出来会把状态栏刷满，而真正在跑的通常只有一两条。
 const maxVisibleNics = 4

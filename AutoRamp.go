@@ -161,6 +161,23 @@ var (
 	interactive  bool
 )
 
+// resetMode 清空上一轮的爬坡 / 固定并发状态，供面板开始新一轮时调用。
+func resetMode() {
+	autoMu.Lock()
+	autoOn = false
+	autoLevel = 0
+	autoPhase = ""
+	autoNote = ""
+	autoBest = 0
+	autoBestConc = 0
+	autoLow = 0
+	autoHigh = 0
+	autoSteps = nil
+	fixedLevel = 0
+	autoMu.Unlock()
+	activeRamp.Store(nil)
+}
+
 func setAutoState(level int, phase string) {
 	autoMu.Lock()
 	defer autoMu.Unlock()

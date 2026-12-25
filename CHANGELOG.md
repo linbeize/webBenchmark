@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.16
+
+### Added — the web panel drives the whole benchmark, and is the default entry point
+
+- **Run with no arguments and webBenchmark now starts the management panel on `0.0.0.0:8080`
+  with no benchmark running.** There is no target on the command line to supply: you set the
+  target and every option from the browser and press Start. A random login token is printed
+  at startup (public bind, so the token is what gates access) and the panel is plain http, so
+  keep it on a trusted network or behind a TLS proxy / SSH tunnel.
+- **The panel can now control everything, not just the limits.** Target URL, concurrency
+  (including auto ramp), protocol, IP family, idle timeout, referer, custom headers, custom
+  IPs, POST body, raw mode, X-Forwarded-For and proxy-header spoofing, and both limits are
+  all editable; runs can be started and stopped repeatedly without restarting the process.
+- **The live view is much more detailed:** instantaneous and average throughput, downloaded
+  bytes, request and failure counts split into timeout / rejected, current concurrency and
+  ramp phase, the measured peak, the full auto-ramp table (per-connection rate and gain per
+  step), and client CPU / memory.
+- **The benchmark engine is now restartable.** Each run gets its own context and resets all
+  counters, so a second run from the panel starts from zero instead of accumulating onto the
+  first, and hitting the traffic cap stops only that run while the panel stays up for the
+  next one. Command-line usage (`-s`, `-c`, …) is unchanged and still runs in the foreground.
+
 ## 0.15
 
 ### Added — traffic/speed limits and a single-node web management panel

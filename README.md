@@ -3,7 +3,7 @@ http benchmark tool to ran out your server bandwidth.
 
 用户在使用本工具前请先查看授权及免责声明，webBenchmark仅仅是一个用于测试网页服务器性能的工具，用作其他用途，后果自负。
 
-Current version: 0.15 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
+Current version: 0.16 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 - random User-Agent on every Request
 - customizable Referer Url,
@@ -23,10 +23,13 @@ Current version: 0.15 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
   downloaded (handy on metered links), and `-max-rate 10MB` holds the *aggregate* download
   speed under 10 MB/s with a single shared token bucket, so the cap does not drift as the
   concurrency changes.
-- **web management panel**: `-web :8080` serves a small dashboard at `http://localhost:8080`
-  that shows live stats and lets you change the speed limit / traffic cap, or stop the run,
-  without restarting the process. Each start prints a fresh random login token (and a
-  direct login link) that stops working when the process exits.
+- **web management panel**: run with no arguments and webBenchmark starts the panel on
+  `0.0.0.0:8080` with no benchmark running, so you can set the target and every option
+  (concurrency, protocol, headers, limits, …), start / stop runs, and watch detailed live
+  stats — throughput, failure breakdown, the auto-ramp table, client CPU / memory — entirely
+  from the browser. Use `-web host:port` to choose the address. Each start prints a fresh
+  random login token (and a direct login link) required to use the panel; it stops working
+  when the process exits.
 - **distributed mode**: one master with a web console drives many agents over a single
   end-to-end encrypted WebSocket, with one-time join tokens, a per-install CA, plain
   http or https, and optional SSH auto-install. See [Distributed mode](#distributed-mode).
@@ -117,12 +120,14 @@ Current version: 0.15 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
           second); empty means unlimited. One shared token bucket limits the total rate,
           independent of how many connections are running
     -web string
-          serve a web management panel at this address, e.g. :8080 or 127.0.0.1:8080
-          (a bare port is bound to localhost). The panel shows live stats and can change
-          the speed limit / traffic cap or stop the run. There is no default port: the
-          panel is off unless -web is given. Log in with the token printed at startup;
-          scripts can send it as "Authorization: Bearer <token>". Note that :8080
-          listens on every interface, and the panel is plain http
+          serve the web management panel at this address, e.g. :8080 or 127.0.0.1:8080
+          (a bare port is bound to localhost). From the panel you can set the target and
+          every option, start / stop runs, change the speed limit / traffic cap, and watch
+          detailed live stats. When webBenchmark is started with no arguments at all, the
+          panel defaults to 0.0.0.0:8080 and no run starts until you start one from the
+          browser. Log in with the token printed at startup; scripts can send it as
+          "Authorization: Bearer <token>". The panel is plain http with no default port
+          unless the no-argument default applies; keep it on a trusted network
 
 # Download
 
