@@ -131,7 +131,7 @@ Current version: 0.16 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 # Download
 
-    https://github.com/maintell/webBenchmark/releases/latest
+    https://github.com/linbeize/webBenchmark/releases/latest
 
 Asset names:
 
@@ -142,7 +142,7 @@ Asset names:
 
 # Usage on Linux
 
-    wget https://github.com/maintell/webBenchmark/releases/latest/download/webBenchmark_linux_x64
+    wget https://github.com/linbeize/webBenchmark/releases/latest/download/webBenchmark_linux_x64
     chmod +x webBenchmark_linux_x64
     ./webBenchmark_linux_x64 -c 32 -s https://target.url
 
@@ -161,6 +161,42 @@ Asset names:
     ./webBenchmark_linux_x64 -c 8 -rcvbuf 262144 -s https://target.url
     # noisy link: longer measurement windows make the automatic ramp less jittery
     ./webBenchmark_linux_x64 -s https://target.url -ramp-window 8
+
+# Web management panel
+
+Run the binary with **no arguments** and it starts a browser panel instead of a benchmark:
+
+    ./webBenchmark_linux_x64
+    # web panel: http://127.0.0.1:8080/
+    #   login token: 1af3f39b454ef0b30da8e3384ce36c11
+    #   direct link: http://127.0.0.1:8080/#token=1af3f39b...
+
+No run starts on its own. Open the link, log in with the printed token, then set the
+target and any options (concurrency, protocol, headers, custom IPs, POST body, speed
+limit, traffic cap, …) and press **Start**. The panel shows live throughput, the failure
+breakdown, the auto-ramp table and client CPU / memory, and you can change the limits or
+stop and start new runs without restarting the process.
+
+- The no-argument default binds **`0.0.0.0:8080`** (reachable from the network). Pick a
+  different address with `-web`, e.g. `-web 127.0.0.1:8080` for local only.
+- Add `-web host:port` to a normal command line (`-s ...`) to run from the terminal **and**
+  watch / control the same run from the browser.
+- A fresh random login token is printed at every startup and is required to use the panel;
+  it stops working when the process exits. Scripts can authenticate with the header
+  `Authorization: Bearer <token>`.
+
+The panel is plain **http** with no built-in TLS. The token gates access, but on an
+untrusted network it can be sniffed, so prefer binding to localhost and reaching it through
+an SSH tunnel:
+
+    # on your machine
+    ssh -L 8080:127.0.0.1:8080 user@server
+    # on the server
+    ./webBenchmark -web 127.0.0.1:8080
+    # then open http://127.0.0.1:8080/ locally
+
+For driving **many** hosts from one console with authenticated agents and a real CA, use
+[Distributed mode](#distributed-mode) instead.
 
 # Distributed mode
 
